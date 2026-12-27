@@ -6,6 +6,7 @@ const states={ok:"Проходит",fail:"Исправить",review:"Не пр�
 let selection=[],result=[],running=false,generation=0,lastScope="",lastEvidence=[];
 function invalidate(){
  generation++;
+ document.dispatchEvent(new CustomEvent("tt:invalidate"));
  $("reports").hidden=true;$("save").hidden=true;result=[];
 }
 function useRules(r){
@@ -15,11 +16,20 @@ function useRules(r){
 function readRules(){
  const r={};for(const k of nodes)r[k]=fm.elements.namedItem(k).value.trim();r.notes=$("notes").value.trim();return r;
 }
-function setFiles(files){
+function setFiles(files, received=true){
  selection=Array.from(files);invalidate();$("list").replaceChildren();
- for(const f of selection){const li=document.createElement("li");li.textContent=f.name+" · "+new Intl.NumberFormat("ru").format(f.size)+" байт"+(f.size>50e6?" · превысил лимит 50 МБ":"");$("list").append(li);}
+ selection.forEach((f,index)=>{
+  const li=document.createElement("li"),text=document.createElement("span"),remove=document.createElement("button");
+  text.className="selectedFileName";text.textContent=f.name+" · "+new Intl.NumberFormat("ru").format(f.size)+" байт"+(f.size>50e6?" · превысил лимит 50 МБ":"");
+  remove.type="button";remove.className="removeFile";remove.setAttribute("aria-label","Удалить "+f.name);remove.title="Удалить файл";
+  remove.innerHTML='<svg width="17" height="17" viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M5.5 5.5 14.5 14.5M14.5 5.5 5.5 14.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>';
+  remove.addEventListener("click",()=>{setFiles(selection.filter((_,i)=>i!==index),false);const next=$("list").querySelectorAll(".removeFile");(next[Math.min(index,next.length-1)]||$("uploadIcon")).focus();});
+  li.append(text,remove);$("list").append(li);
+ });
+ $("files").value="";
  $("check").disabled=!selection.length||running;
  $("msg").textContent=selection.length?"Файлов выбрано: "+selection.length+"."+(selection.length>20?" Лимит 20: "+(selection.length-20)+" не попадут в отчёт.":""):"";
+ if(received&&selection.length)document.dispatchEvent(new CustomEvent("tt:received"));
 }
 $("preset").addEventListener("change",e=>{const preset=TT.presets[e.target.value];
  fm.elements.dimensions.value=preset?.dimensions??"";
@@ -45,12 +55,12 @@ $("txtfile").addEventListener("change",async e=>{
   hideEvidence();briefSheets=sheets; $("briefSheet").replaceChildren();
   sheets.forEach((s,i)=>$("briefSheet").add(new Option(s.name,String(i))));
   setBriefText(sheets[0].text);$("sheetPicker").hidden=sheets.length<2;
-  $("parseMsg").textContent=sheets.length>1?"Листы загружены. Выбери лист с требованиями.":"Текст открыт. Можно проверять макет.";
+  $("parseMsg").textContent=sheets.length>1?"Листы загружены. Выбери лист с требованиями.":"Документ загружен. Можно проверять макет.";
  }catch(err){if(g===briefGeneration)$("parseMsg").textContent=err instanceof Error?err.message:"Не получилось открыть документ.";}
 });
 function inspectBrief(){
  const input=$("brief").value.trim();
- if(!input){$("parseMsg").textContent="Сначала вставь ТТ или выбери документ.";return null;}
+ if(!input){$("parseMsg").textContent="Сначала вставь ТТ или загрузи документ.";return null;}
  const p=TT.propose(input,$("preset").value);
  const r={...p.rules};
  const preset=TT.presets[$("preset").value];
@@ -67,6 +77,29 @@ for(const n of ["dragover","dragenter","dragleave","drop"])$("drop").addEventLis
  e.preventDefault();$("drop").classList.toggle("drag",n==="dragover"||n==="dragenter");if(n==="drop")setFiles(e.dataTransfer.files);
 });
 function node(tag,txt,cls){const n=document.createElement(tag);if(txt)n.textContent=txt;if(cls)n.className=cls;return n;}
+const checklistItems=[
+ ["format","Формат и вылеты","Убедись, что размер верный, фон и элементы выходят за линию реза. Вылеты — по ТТ, не по привычке."],
+ ["safe","Безопасная зона","Важный текст, логотипы, номера и QR-коды внутри безопасного поля. Часто 3–5 мм; точное значение зависит от реза и сгиба."],
+ ["color","Цвет","Сверь нужную модель CMYK / RGB / Pantone и профиль с типографией. Цвет на экране не гарантирует совпадения с отпечатком."],
+ ["dpi","Разрешение графики","Проверь эффективное разрешение в конечном размере печати. Для листовой продукции часто 300 ppi; для широкого формата нормы другие."],
+ ["fonts","Шрифты и черный текст","Внутри PDF шрифты внедрены или текст переведен в кривые по ТТ. Для мелкого черного текста уточни правило 100% K."],
+ ["finish","Отделка и вырубка","Если нужна отделка, сверь CutContour, плашки лака, биговку, слои, отсутствие лишних заливок и замкнутость контуров."],
+ ["copy","Текст и данные","Проверь орфографию, даты, QR-коды, ссылки и телефоны. Автоматическая предпечатная проверка не оценивает их смысл."]
+];
+function makeChecklist(file){
+ const box=node("details",null,"manualChecklist"),summary=node("summary","Ручной чек-лист перед печатью · 0 из 7");
+ box.append(summary,node("p","Отметь пункты после самостоятельной проверки. Для неприменимых пунктов выбери «Не нужно». Эти отметки не меняют автоматический отчет.","checkIntro"));
+ const rows=node("div",null,"checkItems");
+ file.manualChecks=Object.fromEntries(checklistItems.map(([key])=>[key,"pending"]));
+ const update=()=>{const done=Object.values(file.manualChecks).filter(x=>x!=="pending").length;summary.textContent="Ручной чек-лист перед печатью · "+done+" из "+checklistItems.length};
+ checklistItems.forEach(([key,title,detail])=>{
+  const row=node("div",null,"manualCheckRow"),copy=node("div");copy.append(node("strong",title),node("p",detail));
+  const select=node("select",null,"manualChoice");select.setAttribute("aria-label",title+": ручная проверка");
+  select.append(new Option("Не проверено","pending"),new Option("Проверено","done"),new Option("Не нужно","na"));
+  select.addEventListener("change",()=>{file.manualChecks[key]=select.value;row.dataset.manualState=select.value;update()});
+  row.append(copy,select);rows.append(row);
+ });box.append(rows);return box;
+}
 function render(res,scope,evidence){
  $("result").replaceChildren();
  $("reportScope").textContent=scope;
@@ -79,6 +112,7 @@ function render(res,scope,evidence){
   s.append(node("p","Исправить: "+fail+" · Не проверено автоматически: "+review+" · Пройдено: "+ok,"sub"));
   for(const a of [...f.rows].sort((a,b)=>["fail","review","ok","info"].indexOf(a.status)-["fail","review","ok","info"].indexOf(b.status))){const row=node("div",null,"statusRow");row.append(node("strong",states[a.status],a.status),node("div",a.title+": "+a.detail));s.append(row);}
   if(f.notes){const d=node("details");d.append(node("summary","Исходные требования / ручная проверка"),node("p",f.notes,"brieflines"));s.append(d);}
+  s.append(makeChecklist(f));
   $("result").append(s);
  }
  $("reports").hidden=false;$("save").hidden=false;$("reportTitle").focus();
@@ -104,12 +138,12 @@ async function run(){
   }
  }
  running=false;$("check").disabled=!selection.length;
- if(gen===generation){result=out;lastScope=scope;lastEvidence=auto?.evidence??[];render(out,lastScope,lastEvidence);$("msg").textContent="Проверено файлов: "+out.length+"."+(selection.length>20?" За один раз читаются первые 20.":"");}
+ if(gen===generation){result=out;lastScope=scope;lastEvidence=auto?.evidence??[];render(out,lastScope,lastEvidence);document.dispatchEvent(new CustomEvent("tt:result",{detail:{success:!excluded&&out.length>0&&out.every(f=>f.rows.some(row=>row.status==="ok")&&f.rows.every(row=>row.status!=="fail"&&(row.status!=="review"||row.title==="Исходный текст ТТ")))}}));$("msg").textContent="Проверено файлов: "+out.length+"."+(selection.length>20?" За один раз читаются первые 20.":"");}
  else $("msg").textContent="Параметры изменились. Запусти проверку снова.";
 }
 $("check").addEventListener("click",run);
 $("save").addEventListener("click",()=>{
- const report=result.map(f=>f.name+"\n"+f.rows.map(x=>states[x.status]+" | "+x.title+": "+x.detail).join("\n")+(f.notes?"\nТТ/вручную:\n"+f.notes:"")).join("\n\n");
+ const report=result.map(f=>f.name+"\n"+f.rows.map(x=>states[x.status]+" | "+x.title+": "+x.detail).join("\n")+(f.notes?"\nТТ/вручную:\n"+f.notes:"")+"\n\nРучной чек-лист:\n"+checklistItems.map(([key,title])=>title+" — "+({done:"Проверено дизайнером",na:"Не применимо",pending:"Не проверено"}[f.manualChecks?.[key]||"pending"])).join("\n")).join("\n\n");
  const url=URL.createObjectURL(new Blob(["\uFEFF","Отчёт ТТ-чекера\n",lastScope,"\n\n",lastEvidence.map(x=>(evidenceLabels[x.key]??x.key)+": "+x.value+" ← "+x.lines.join(" / ")).join("\n"),"\n\n",report],{type:"text/plain;charset=utf-8"}));const a=node("a");a.href=url;a.download="tt-report.txt";a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
 });
 $("reset").addEventListener("click",()=>{

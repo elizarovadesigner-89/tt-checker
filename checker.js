@@ -168,7 +168,39 @@ async function inspect(file,lib){
   if(!lib)throw Error("Модуль чтения PDF не загрузился.");
   const pdf=await lib.PDFDocument.load(u,{updateMetadata:false});const key=k=>lib.PDFName.of(k);
   function box(n,k){const arr=n.lookupMaybe(key(k),lib.PDFArray);if(!arr||arr.size()!==4)return null;const v=[0,1,2,3].map(i=>arr.lookup(i,lib.PDFNumber).asNumber());return v.every(Number.isFinite)&&v[2]>v[0]&&v[3]>v[1]?v:null;}
-  return {format:ex==="AI"?"AI":"PDF",name:file.name,weight:file.size,expectedExt:ex,pdfCompatible:ex==="AI",sheets:pdf.getPages().map(p=>{
+  // Inspect declared PDF font resources, including nested form XObjects.
+  // A resource can be unused, so this never certifies the rendered page.
+  const fontNames=new Set(),unembedded=new Set(),seen=new Set();let resourcesVisited=0,fontScanComplete=true;
+  function fontsIn(resources,depth=0){
+   if(!resources||seen.has(resources))return;
+   if(depth>12||++resourcesVisited>1500){fontScanComplete=false;return;}
+   seen.add(resources);
+   const dict=(d,k)=>{try{return d.lookupMaybe(key(k),lib.PDFDict)}catch{return null}};
+   const value=(d,k)=>{try{return d.lookupMaybe(key(k),lib.PDFName)?.decodeText()??""}catch{return ""}};
+   try{
+    const fonts=dict(resources,"Font");
+    for(const id of fonts?.keys()??[]){
+     const font=fonts.lookupMaybe(id,lib.PDFDict);if(!font)continue;
+     const name=value(font,"BaseFont")||id.decodeText();
+     const subtype=value(font,"Subtype");fontNames.add(name);
+     if(subtype==="Type3")continue;
+     let actual=font;
+     if(subtype==="Type0"){
+      const descendants=font.lookupMaybe(key("DescendantFonts"),lib.PDFArray);
+      actual=descendants?.lookupMaybe(0,lib.PDFDict);if(!actual){fontScanComplete=false;continue;}
+     }
+     const descriptor=dict(actual,"FontDescriptor");
+     if(!descriptor||!["FontFile","FontFile2","FontFile3"].some(k=>descriptor.has(key(k))))unembedded.add(name);
+    }
+    const xobjects=dict(resources,"XObject");
+    for(const id of xobjects?.keys()??[]){
+     const stream=xobjects.lookup(id);const sd=stream?.dict;
+     if(sd&&value(sd,"Subtype")==="Form")fontsIn(dict(sd,"Resources"),depth+1);
+    }
+   }catch{fontScanComplete=false;}
+  }
+  for(const page of pdf.getPages())try{fontsIn(page.node.Resources());}catch{fontScanComplete=false;}
+  return {format:ex==="AI"?"AI":"PDF",name:file.name,weight:file.size,expectedExt:ex,pdfCompatible:ex==="AI",fontAudit:{names:[...fontNames],unembedded:[...unembedded],complete:fontScanComplete},sheets:pdf.getPages().map(p=>{
     const n=p.node,trim=box(n,"TrimBox"),bleed=box(n,"BleedBox");const flag=n.lookupMaybe(key("UserUnit"),lib.PDFNumber);const scale=ptmm*(flag?.asNumber()||1);const a=((p.getRotation().angle%360)+360)%360;
     const media=p.getMediaBox(), bounds=[media.x,media.y,media.x+media.width,media.y+media.height];
     const encloses=(outer,inner)=>outer[0]<=inner[0]+.001&&outer[1]<=inner[1]+.001&&outer[2]>=inner[2]-.001&&outer[3]>=inner[3]-.001;
@@ -204,7 +236,11 @@ function validate(f,r){
    if(!f.sheets.length)add("review","Размер","В PDF нет страниц.");
    f.sheets.forEach((p,i)=>{const t="Обрезной размер / стр. "+(i+1);if(p.trimOutside)add("fail",t,"Обрезная рамка выходит за физическую границу страницы PDF.");else if(p.w===null)add("review",t,"TrimBox не задан явно. Не подставляем размер целого листа.");else add(dims.some(([x,y])=>Math.abs(x-p.w)<=.1&&Math.abs(y-p.h)<=.1)?"ok":"fail",t,str(p.w)+" × "+str(p.h)+" мм; ожидалось "+r.dimensions+" мм.");});
   }else add("review","Размер","Нельзя подтвердить физический обрезной размер. Для проверки нужен PDF с явно заданным TrimBox.");
- }else if(f.w)add("info","Размер в пикселях",f.w+" × "+f.h+" px. ТТ не задано.");
+ }else if(f.w)add("info","Размер в пикселях",f.w+" × "+f.h+" px. Обрезной размер не задан.");
+ else if(f.sheets)f.sheets.forEach((p,i)=>{
+  if(p.trimOutside)add("fail","Обрезная рамка / стр. "+(i+1),"TrimBox выходит за пределы страницы.");
+  else add(p.w===null?"review":"info","Обрезной размер / стр. "+(i+1),p.w===null?"Явная обрезная рамка TrimBox отсутствует.":str(p.w)+" × "+str(p.h)+" мм. Сверь с размером изделия.");
+ });
  if(r.pages){const n=num(r.pages);add(!f.sheets||!Number.isInteger(n)||n<=0?"review":f.sheets.length===n?"ok":"fail","Количество страниц",f.sheets?"В файле "+f.sheets.length+"; указано "+r.pages+".":"Применимо к PDF.");}
  if(r.bleed){const limits=interval(r.bleed);if(!f.sheets?.length||!limits||limits[1]!==null&&limits[1]<limits[0])add("review","Вылеты","Нужен PDF с явными границами и корректным числом или диапазоном в мм.");
   else f.sheets.forEach((p,i)=>{const title="Вылеты / стр. "+(i+1);if(p.bleedOutside||p.trimOutside){add("fail",title,"Рамка вылетов или обреза выходит за физическую границу страницы PDF (MediaBox). Проверь настройки экспорта.");return;}
@@ -218,8 +254,28 @@ function validate(f,r){
    add(valid?"ok":"fail",title,(valid?"Слева / справа / сверху / снизу"+n+": "+p.edges.map(str).join(" / ")+" мм. ":"Не по ТТ"+n+": "+wrong.join(", ")+". ")+"Требуется "+expected+" мм. Проверены рамки, не заполнение фоном.");
   });
  }
+ if(!r.bleed&&f.sheets)f.sheets.forEach((p,i)=>{
+  const title="Вылеты / стр. "+(i+1);
+  if(p.bleedOutside||p.trimOutside||p.bleedMissesTrim)add("fail",title,"Рамки обреза или вылетов выходят за допустимые границы PDF.");
+  else if(p.edges)add("info",title,"По рамкам PDF: "+p.edges.map(str).join(" / ")+" мм (слева / справа / сверху / снизу). Норму уточни в ТТ; заполнение фоном не измерено.");
+  else add("review",title,"Не заданы отдельные рамки обреза и вылетов либо в ТТ нет нормы.");
+ });
+ if(!f.sheets&&f.w&&f.h&&dims.length===1&&r.unit==="mm"){
+  const [w,h]=dims[0];
+  if(w>0&&h>0&&Math.abs((f.w/f.h)/(w/h)-1)<.03){
+   const dx=f.w*25.4/w,dy=f.h*25.4/h;
+   add("info","Разрешение растра при размере из ТТ","Около "+str(dx)+" × "+str(dy)+" ppi при размере "+w+" × "+h+" мм, если изображение занимает весь указанный формат без дополнительного масштабирования. Это расчёт, а не гарантия качества.");
+  } else add("review","Разрешение растра","Пропорции или масштаб печати не совпадают с указанным размером; эффективное разрешение нельзя определить однозначно.");
+ }
+ if(f.fontAudit){
+  const q=f.fontAudit;
+  if(q.unembedded.length)add("review","Шрифты в PDF","В ресурсах PDF найдены шрифты без встроенного файла: "+q.unembedded.slice(0,12).join(", ")+(q.unembedded.length>12?" и другие":"")+". Некоторые ресурсы могут не использоваться. Проверь шрифты в исходнике и Acrobat.");
+  else if(q.names.length)add("info","Шрифты в PDF","В "+q.names.length+" объявленных ресурсах явных невстроенных шрифтов не найдено. Это не доказывает, что весь текст готов к печати; проверь требования типографии.");
+  if(!q.complete)add("review","Ресурсы шрифтов","Анализ ресурсов неполный. Проверь внедрение шрифтов вручную.");
+ }
  if(r.safe)add("review","Безопасная зона","Отступ "+r.safe+" мм. Вручную сверьте положение текста, знаков и других важных элементов.");
  if(r.color)add(!f.color?"review":f.color===r.color?"ok":"fail","Цветовая модель",f.color?f.color+"; по ТТ: "+r.color+".":"Ожидается "+r.color+". Полная проверка цвета объектов, ICC и красок не выполняется.");
+ if(!r.color&&f.color)add("info","Цветовая модель",f.color+". Требуемую модель уточни в типографии.");
  if(r.notes){
   const manual=[
    ["Разрешение изображений",/\b(?:dpi|ppi)\b|разрешени[ея]/iu,"Проверь эффективное разрешение изображений в масштабе печати."],
